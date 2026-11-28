@@ -115,7 +115,23 @@ impl HostAllocation {
         if len == 0 {
             return true;
         }
-        let address = self.base_ptr.cast::<u8>().add(offset as usize) as *const std::ffi::c_void;
+        // The range must lie inside this allocation: offset is a byte offset,
+        // not an absolute address, so it must not overflow and must not run
+        // past the reservation the pointer was obtained for.
+        let end = match offset.checked_add(len) {
+            Some(end) => end,
+            None => return false,
+        };
+        if self.base_ptr.is_null() || end > self.size {
+            return false;
+        }
+        // SAFETY: `offset` was checked to be within `[0, self.size)`, and
+        // `base_ptr` is a live reservation of at least `self.size` bytes
+        // (VirtualFree happens only in `Drop`), so `base_ptr + offset` stays
+        // inside that reservation.
+        let address = unsafe {
+            self.base_ptr.cast::<u8>().add(offset as usize) as *const std::ffi::c_void
+        };
         // Reserved pages carry no access; committing them makes them read/write.
         let protect = if self.protect == 0 || self.protect == SYS_PAGE_NOACCESS {
             SYS_PAGE_READWRITE
@@ -133,7 +149,6 @@ impl HostAllocation {
         if ptr.is_null() {
             return false;
         }
-        let end = offset.saturating_add(len);
         self.committed_start.fetch_min(offset, Ordering::AcqRel);
         self.committed_end.fetch_max(end, Ordering::AcqRel);
         if self.committed_start.load(Ordering::Acquire) == 0 && end >= self.size {
