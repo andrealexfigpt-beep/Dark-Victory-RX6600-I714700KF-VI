@@ -1604,6 +1604,9 @@ impl NativeMemory {
         let aligned_end = end_va.next_multiple_of(PAGE);
         let size = aligned_end.checked_sub(aligned_va).ok_or_else(|| anyhow::anyhow!("size overflow"))?;
 
+        eprintln!("ensure_committed_allocation: address={:#x}, len={:#x}, aligned_va={:#x}, aligned_end={:#x}, size={:#x}", address_u64, len_u64, aligned_va, aligned_end, size);
+        eprintln!("  allocations before: {:?}", self.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+
         // First, check if there's a placeholder allocation covering this range
         if let Some(placeholder) = self.allocations.iter().find(|a| {
             let a = a.value();
@@ -1612,13 +1615,16 @@ impl NativeMemory {
                 && aligned_end <= a.title_va + a.size
         }) {
             let placeholder = placeholder.value().clone();
+            eprintln!("  Found placeholder: title_va={:#x}, size={:#x}", placeholder.title_va, placeholder.size);
             // Commit the placeholder allocation
             return self.commit_placeholder(placeholder, aligned_va, size);
         }
 
         // No existing allocation (placeholder or committed) covers this range.
         // Create a new committed allocation.
-        self.allocate_committed(aligned_va, size, SYS_PAGE_READWRITE)
+        let result = self.allocate_committed(aligned_va, size, SYS_PAGE_READWRITE);
+        eprintln!("  allocations after allocate_committed: {:?}", self.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+        result
     }
 
     /// Commit a placeholder allocation for the given range.
