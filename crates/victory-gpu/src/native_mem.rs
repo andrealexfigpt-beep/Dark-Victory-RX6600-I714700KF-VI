@@ -2218,15 +2218,19 @@ mod tests {
             // Now create a NativeShadow for this range (as find_handle would do)
             let shadow = NativeShadow::new(mem.clone(), va, size, true).expect("NativeShadow creation failed");
 
-            // Update the shadow - this should trigger host_range which ensures a committed allocation
+            // Simulate title writing to memory: write test data to host allocation
             let test_data: Vec<u8> = (0..size as usize).map(|i| (i & 0xFF) as u8).collect();
+            let alloc = mem.get_allocation(va).expect("Host allocation should exist after NativeShadow creation");
+            unsafe {
+                std::ptr::copy_nonoverlapping(test_data.as_ptr(), alloc.base_ptr.cast::<u8>(), test_data.len());
+            }
+
+            // Update the shadow - syncs host (title) memory to GPU
             let copied = shadow.update(va as usize, test_data.len());
             assert_eq!(copied, test_data.len(), "Update should copy all bytes");
 
             // Verify host allocation was created
-            let alloc = mem.get_allocation(va & !(PAGE - 1)); // Page-aligned base
-            assert!(alloc.is_some(), "Host allocation should have been created on-demand");
-            let alloc = alloc.unwrap();
+            let alloc = mem.get_allocation(va).expect("Host allocation should exist");
             assert!(!alloc.is_placeholder(), "Allocation should be committed");
             assert!(alloc.committed_size() >= size, "Allocation should cover the range");
 
@@ -2254,9 +2258,18 @@ mod tests {
             // Create GPU resource
             let _gpu_binding = mem.create_gpu_resource(va, size, true).expect("GPU resource creation failed");
 
-            // Create NativeShadow and update - should commit the placeholder
+            // Create NativeShadow
             let shadow = NativeShadow::new(mem.clone(), va, size, true).expect("NativeShadow creation failed");
+
+            // Simulate title writing to memory: write test data to host allocation
+            // This should trigger placeholder commitment
             let test_data = vec![0xAB; size as usize];
+            let alloc = mem.get_allocation(va).expect("Placeholder allocation should exist");
+            unsafe {
+                std::ptr::copy_nonoverlapping(test_data.as_ptr(), alloc.base_ptr.cast::<u8>(), test_data.len());
+            }
+
+            // Update the shadow - syncs host (title) memory to GPU, commits placeholder
             let copied = shadow.update(va as usize, test_data.len());
             assert_eq!(copied, test_data.len());
 
@@ -2282,9 +2295,15 @@ mod tests {
 
             let shadow = NativeShadow::new(mem.clone(), va, size, true).expect("NativeShadow creation failed");
 
-            // Update only the middle page
+            // Simulate title writing to middle page of memory
             let page_offset = PAGE as usize;
             let page_data = vec![0xCD; PAGE as usize];
+            let alloc = mem.get_allocation(va).expect("Host allocation should exist");
+            unsafe {
+                std::ptr::copy_nonoverlapping(page_data.as_ptr(), alloc.base_ptr.cast::<u8>().add(page_offset), page_data.len());
+            }
+
+            // Update only the middle page
             let copied = shadow.update(va as usize + page_offset, page_data.len());
             assert_eq!(copied, page_data.len());
 
