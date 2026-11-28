@@ -66,8 +66,10 @@ pub struct HostAllocation {
     placeholder: AtomicBool,
     /// Underlying Windows allocation (for VirtualFree on drop).
     pub base_ptr: *mut std::ffi::c_void,
-    /// Actual committed size.
-    committed_size: AtomicU64,
+    /// Highest committed offset (0 until pages are committed).
+    committed_end: AtomicU64,
+    /// Lowest committed offset (`u64::MAX` until pages are committed).
+    committed_start: AtomicU64,
 }
 
 impl std::fmt::Debug for HostAllocation {
@@ -88,13 +90,56 @@ impl HostAllocation {
         self.placeholder.load(Ordering::Acquire)
     }
 
+    /// Bytes committed from the start of the allocation.
     pub fn committed_size(&self) -> u64 {
-        self.committed_size.load(Ordering::Acquire)
+        if self.committed_start.load(Ordering::Acquire) == 0 {
+            self.committed_end.load(Ordering::Acquire)
+        } else {
+            0
+        }
     }
 
-    pub(crate) fn set_committed(&self, size: u64) {
-        self.placeholder.store(false, Ordering::Release);
-        self.committed_size.store(size, Ordering::Release);
+    /// Whether `[offset, offset + len)` (relative to this allocation) is committed.
+    fn covers(&self, offset: u64, len: u64) -> bool {
+        let start = self.committed_start.load(Ordering::Acquire);
+        let end = self.committed_end.load(Ordering::Acquire);
+        offset >= start && offset.checked_add(len).is_some_and(|at| at <= end)
+    }
+
+    /// Commit host pages covering `[offset, offset + len)` of this allocation
+    /// (both page-aligned). Committing a sub-range of a reservation leaves the
+    /// rest uncommitted, so surrounding bytes are untouched. Returns whether the
+    /// commit succeeded; once the whole allocation is committed it is no longer
+    /// a placeholder.
+    fn commit_pages(&self, offset: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let address = self.base_ptr.cast::<u8>().add(offset as usize) as *const std::ffi::c_void;
+        // Reserved pages carry no access; committing them makes them read/write.
+        let protect = if self.protect == 0 || self.protect == SYS_PAGE_NOACCESS {
+            SYS_PAGE_READWRITE
+        } else {
+            self.protect
+        };
+        let ptr = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                address,
+                len as usize,
+                SYS_MEM_COMMIT,
+                protect,
+            )
+        };
+        if ptr.is_null() {
+            return false;
+        }
+        let end = offset.saturating_add(len);
+        self.committed_start.fetch_min(offset, Ordering::AcqRel);
+        self.committed_end.fetch_max(end, Ordering::AcqRel);
+        if self.committed_start.load(Ordering::Acquire) == 0 && end >= self.size {
+            self.placeholder.store(false, Ordering::Release);
+        }
+        true
     }
 }
 
@@ -1009,25 +1054,65 @@ impl NativeMemory {
     }
 
     /// Allocate title virtual memory (replaces XMemVirtualAlloc).
-    /// Returns the base title VA.
-    /// 
-    /// Note: The native backend only supports committed allocations (placeholder=false).
-    /// Placeholder reservations are handled by xmem/Windows directly; the backend is
-    /// notified only for committed ranges. This function always creates a committed
-    /// allocation at an OS-chosen host address, keyed by the title VA.
+    /// Returns the title VA the range is registered under.
+    ///
+    /// A placeholder request reserves host address space (no committed pages);
+    /// the pages are committed on first use by [`ensure_committed_allocation`].
+    /// A committed request creates committed pages immediately. In both cases the
+    /// host address is chosen by the OS and the range is keyed by its title VA
+    /// (or by the host address when the title named none, i.e. an address of 0).
     pub fn allocate(&self, title_va: u64, size: u64, protect: u32, placeholder: bool) -> anyhow::Result<u64> {
         anyhow::ensure!(size != 0, "empty allocation");
+        // A zero address means "any": the title did not name a fixed address, so
+        // the range is registered under the host address the OS hands back.
+        let fixed = title_va != 0;
         let aligned_va = title_va & !(PAGE - 1);
         let size = size.checked_add(title_va - aligned_va)
             .and_then(|n| n.checked_next_multiple_of(PAGE))
             .ok_or_else(|| anyhow::anyhow!("allocation size overflow"))?;
         anyhow::ensure!(aligned_va.checked_add(size).is_some(), "allocation address overflow");
+        if fixed {
+            anyhow::ensure!(
+                !self.title_range_overlaps(aligned_va, size),
+                "title VA range {:#x}+{:#x} overlaps an existing allocation",
+                aligned_va,
+                size
+            );
+        }
 
         if placeholder {
-            // Placeholder reservations are not created by the native backend.
-            // xmem/Windows handles reservation; backend is notified only for committed ranges.
-            // Treat as a committed allocation at OS-chosen address.
-            debug!("Placeholder allocation requested at title VA {:#x}; creating committed allocation instead", aligned_va);
+            // Reserve host address space without committing, matching the title's
+            // reservation of 64 KiB pages. The backend keeps the reservation so
+            // later commits of parts of it (on first CPU/GPU use) have a home;
+            // nothing is committed until `ensure_committed_allocation` asks.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    std::ptr::null_mut(),
+                    size as usize,
+                    SYS_MEM_RESERVE,
+                    SYS_PAGE_NOACCESS,
+                )
+            };
+            if ptr.is_null() {
+                self.stats.allocation_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(anyhow::anyhow!("VirtualAlloc reserve failed"));
+            }
+
+            let host_va = ptr as u64;
+            let key = if fixed { aligned_va } else { host_va };
+            let alloc = Arc::new(HostAllocation {
+                title_va: key,
+                size,
+                protect,
+                placeholder: AtomicBool::new(true),
+                base_ptr: ptr,
+                committed_end: AtomicU64::new(0),
+                committed_start: AtomicU64::new(u64::MAX),
+            });
+            self.allocations.insert(key, alloc);
+            self.stats.host_allocations.fetch_add(1, Ordering::Relaxed);
+            debug!("Reserved title VA {:#x} + {:#x} (placeholder) -> host VA {:#x}", key, size, host_va);
+            return Ok(key);
         }
 
         // Always create committed allocation at OS-chosen address
@@ -1045,19 +1130,21 @@ impl NativeMemory {
         }
 
         let host_va = ptr as u64;
+        // Key by the title VA when one was named, otherwise by the host address.
+        let key = if fixed { aligned_va } else { host_va };
         let alloc = Arc::new(HostAllocation {
-            title_va: aligned_va,
+            title_va: key,
             size,
             protect,
             placeholder: AtomicBool::new(false),
             base_ptr: ptr,
-            committed_size: AtomicU64::new(size),
+            committed_end: AtomicU64::new(size),
+            committed_start: AtomicU64::new(0),
         });
-        // Key by title VA (aligned_va) for lookup consistency
-        self.allocations.insert(aligned_va, alloc);
+        self.allocations.insert(key, alloc);
         self.stats.host_allocations.fetch_add(1, Ordering::Relaxed);
-        debug!("Allocated title VA {:#x} + {:#x} -> host VA {:#x}", aligned_va, size, host_va);
-        Ok(aligned_va)
+        debug!("Allocated title VA {:#x} + {:#x} -> host VA {:#x}", key, size, host_va);
+        Ok(key)
     }
 
     /// Free title virtual memory (replaces XMemVirtualFree).
@@ -1205,11 +1292,11 @@ impl NativeMemory {
     /// Declare that the GPU will write to a range of a resource.
     /// This is used to track dirty ranges for readback.
     pub fn gpu_writes(&self, title_va: u64, offset: u64, len: u64) -> anyhow::Result<()> {
-        let Some(binding) = self.gpu_bindings.get(&title_va) else {
-            return Err(anyhow::anyhow!("No GPU resource bound to title VA {:#x}", title_va));
-        };
+        let (binding, base) = self.binding_with_offset(title_va)
+            .ok_or_else(|| anyhow::anyhow!("No GPU resource bound to title VA {:#x}", title_va))?;
 
-        if offset.checked_add(len).is_none_or(|end| end > binding.size) {
+        let range_offset = base.checked_add(offset).ok_or_else(|| anyhow::anyhow!("GPU write offset overflow"))?;
+        if range_offset.checked_add(len).is_none_or(|end| end > binding.size) {
             return Err(anyhow::anyhow!("GPU write exceeds resource bounds"));
         }
 
@@ -1224,12 +1311,14 @@ impl NativeMemory {
     /// Upload data from CPU to GPU resource (CPU -> VRAM).
     /// Uses persistent upload ring buffer with batch fence synchronization.
     pub fn upload_to_gpu(&self, title_va: u64, offset: u64, data: &[u8]) -> anyhow::Result<()> {
-        let Some(binding) = self.gpu_bindings.get(&title_va) else {
-            return Err(anyhow::anyhow!("No GPU resource bound to title VA {:#x}", title_va));
-        };
+        let (binding, base) = self.binding_with_offset(title_va)
+            .ok_or_else(|| anyhow::anyhow!("No GPU resource bound to title VA {:#x}", title_va))?;
 
         let size = data.len() as u64;
-        if offset.checked_add(size).is_none_or(|end| end > binding.size) {
+        // `offset` is relative to the resource; an interior `title_va` shifts it
+        // by its distance from the binding's start.
+        let resource_offset = base.checked_add(offset).ok_or_else(|| anyhow::anyhow!("Upload offset overflow"))?;
+        if resource_offset.checked_add(size).is_none_or(|end| end > binding.size) {
             return Err(anyhow::anyhow!("Upload exceeds resource bounds"));
         }
 
@@ -1271,7 +1360,7 @@ impl NativeMemory {
             binding.activate(&copy_list);
             copy_list.CopyBufferRegion(
                 &binding.resource,
-                offset,
+                resource_offset,
                 &ring.resource,
                 ring_offset,
                 size,
@@ -1445,11 +1534,13 @@ impl NativeMemory {
     /// Read back data from GPU resource to CPU (VRAM -> CPU).
     /// Uses persistent readback ring buffer.
     pub fn readback_from_gpu(&self, title_va: u64, offset: u64, size: u64) -> anyhow::Result<Vec<u8>> {
-        let Some(binding) = self.gpu_bindings.get(&title_va) else {
-            return Err(anyhow::anyhow!("No GPU resource bound to title VA {:#x}", title_va));
-        };
+        let (binding, base) = self.binding_with_offset(title_va)
+            .ok_or_else(|| anyhow::anyhow!("No GPU resource bound to title VA {:#x}", title_va))?;
 
-        if offset.checked_add(size).is_none_or(|end| end > binding.size) {
+        // `offset` is relative to the resource; an interior `title_va` shifts it
+        // by its distance from the binding's start.
+        let resource_offset = base.checked_add(offset).ok_or_else(|| anyhow::anyhow!("Readback offset overflow"))?;
+        if resource_offset.checked_add(size).is_none_or(|end| end > binding.size) {
             return Err(anyhow::anyhow!("Readback exceeds resource bounds"));
         }
 
@@ -1484,7 +1575,7 @@ impl NativeMemory {
                 &ring.resource,
                 ring_offset,
                 &binding.resource,
-                offset,
+                resource_offset,
                 size,
             );
         }
@@ -1553,6 +1644,17 @@ impl NativeMemory {
             .map(|b| b.value().clone())
     }
 
+    /// Resolve the binding that holds the title bytes starting at `title_va`,
+    /// together with the byte offset of `title_va` within that binding's
+    /// resource. An exact binding wins; otherwise the innermost binding that
+    /// contains `title_va` is used, so interior addresses resolve to their
+    /// containing resource exactly as [`get_gpu_va`] does.
+    fn binding_with_offset(&self, title_va: u64) -> Option<(Arc<GpuResourceBinding>, u64)> {
+        let binding = self.binding_containing(title_va)?;
+        let base = title_va.checked_sub(binding.title_va)?;
+        Some((binding, base))
+    }
+
     /// Check if a title VA has a GPU resource bound.
     pub fn has_gpu_binding(&self, title_va: u64) -> bool {
         self.binding_containing(title_va).is_some()
@@ -1563,13 +1665,12 @@ impl NativeMemory {
         self.allocations.get(&title_va).map(|a| a.clone())
     }
 
-    /// Find a committed allocation covering the given address range.
+    /// Find an allocation whose committed pages cover the given range.
     fn find_committed_allocation(&self, address: usize, len: usize) -> Option<Arc<HostAllocation>> {
         self.allocations.iter().find(|a| {
             let a = a.value();
-            (address as u64).checked_sub(a.title_va).is_some_and(|off| {
-                off.checked_add(len as u64).is_some_and(|end| end <= a.committed_size())
-            })
+            !a.is_placeholder()
+                && (address as u64).checked_sub(a.title_va).is_some_and(|off| a.covers(off, len as u64))
         }).map(|a| a.value().clone())
     }
 
@@ -1585,19 +1686,56 @@ impl NativeMemory {
         let aligned_end = end_va.next_multiple_of(PAGE);
         let size = aligned_end.checked_sub(aligned_va).ok_or_else(|| anyhow::anyhow!("size overflow"))?;
 
-        // First, check if there's already a committed allocation covering this range
+        // A committed allocation already covers this range.
         if let Some(allocation) = self.find_committed_allocation(address, len) {
             return Ok(allocation);
         }
 
-        // No existing committed allocation covers this range.
+        // A placeholder reservation covers this range: commit just the pages it
+        // needs, leaving the rest of the reservation (and thus its bytes) alone.
+        if let Some(placeholder) = self.allocations.iter().find(|a| {
+            let a = a.value();
+            a.is_placeholder()
+                && aligned_va >= a.title_va
+                && aligned_end <= a.title_va.saturating_add(a.size)
+        }) {
+            let allocation = placeholder.value().clone();
+            drop(placeholder);
+            let offset = aligned_va - allocation.title_va;
+            anyhow::ensure!(
+                allocation.commit_pages(offset, size),
+                "VirtualAlloc commit failed for title VA {:#x}+{:#x}",
+                aligned_va,
+                size
+            );
+            return Ok(allocation);
+        }
+
+        // No existing allocation covers this range.
         // Create a new committed allocation at OS-chosen address.
         self.allocate_committed(aligned_va, size, SYS_PAGE_READWRITE)
+    }
+
+    /// Whether any registered allocation's title range overlaps
+    /// `[title_va, title_va + size)`.
+    fn title_range_overlaps(&self, title_va: u64, size: u64) -> bool {
+        let end = title_va.saturating_add(size);
+        self.allocations.iter().any(|a| {
+            let other = a.value();
+            let other_end = other.title_va.saturating_add(other.size);
+            title_va < other_end && other.title_va < end
+        })
     }
 
     /// Allocate a new committed host allocation for the given title VA.
     /// Allocates at any available host address (not necessarily the title VA).
     fn allocate_committed(&self, title_va: u64, size: u64, protect: u32) -> anyhow::Result<Arc<HostAllocation>> {
+        anyhow::ensure!(
+            !self.title_range_overlaps(title_va, size),
+            "title VA range {:#x}+{:#x} overlaps an existing allocation",
+            title_va,
+            size
+        );
         // Allocate at any available address (NULL = let OS choose)
         let ptr = unsafe {
             windows_sys::Win32::System::Memory::VirtualAlloc(
@@ -1620,7 +1758,8 @@ impl NativeMemory {
             protect,
             placeholder: AtomicBool::new(false),
             base_ptr: ptr,
-            committed_size: AtomicU64::new(size),
+            committed_end: AtomicU64::new(size),
+            committed_start: AtomicU64::new(0),
         });
         // Key by title VA for lookup consistency
         self.allocations.insert(title_va, alloc.clone());
@@ -2191,49 +2330,45 @@ mod tests {
             assert_eq!(readback, test_data, "Data mismatch after upload/readback");
         }
 
-        /// Test that NativeShadow works with on-demand committed allocation (production path).
-        /// This simulates the scenario where xmem allocates committed memory and notifies the backend,
-        /// then the title writes to it and NativeShadow syncs to GPU.
+        /// A placeholder reservation is committed on first use: partial commits
+        /// must not fault on write and must preserve the reservation's bytes.
         #[test]
-        fn test_native_shadow_on_demand_committed_allocation() {
+        fn test_native_shadow_with_placeholder_allocation() {
             let (device, copy_queue) = create_test_device();
             let mem = Arc::new(NativeMemory::new(device.clone(), copy_queue.clone()).expect("Failed to create native memory"));
 
-            // Allocate committed memory directly (like xmem would for a committed allocation)
+            // Reserve address space without committing (like XMemVirtualAlloc with
+            // PAGES_64K and no MEM_COMMIT).
             let va = 0x1300_0000;
             let size = PAGE * 16; // 1 MiB
-            mem.allocate(va, size, 0x04, false).expect("Committed allocation failed");
+            mem.allocate(va, size, 0x04, true).expect("Placeholder allocation failed");
 
-            // Verify it's committed
-            let alloc = mem.get_allocation(va).expect("Committed allocation should exist");
-            assert!(!alloc.is_placeholder());
-            assert_eq!(alloc.committed_size(), size);
+            // Verify it is reserved but not committed.
+            let alloc = mem.get_allocation(va).expect("Placeholder allocation should exist");
+            assert!(alloc.is_placeholder(), "placeholder must not be committed on reserve");
+            assert_eq!(alloc.committed_size(), 0, "placeholder holds no committed pages");
 
-            // Create GPU resource
+            // Create GPU resource and shadow for the reserved range.
             let _gpu_binding = mem.create_gpu_resource(va, size, true).expect("GPU resource creation failed");
-
-            // Create NativeShadow
             let shadow = NativeShadow::new(mem.clone(), va, size, true).expect("NativeShadow creation failed");
 
-            // Simulate title writing to memory
+            // First update commits the reservation, so a title write is safe now.
+            let copied = shadow.update(va as usize, size as usize);
+            assert_eq!(copied, size as usize, "First update should return full size");
+            let alloc = mem.get_allocation(va).expect("Allocation should still be registered");
+            assert!(!alloc.is_placeholder(), "placeholder should be committed after first use");
+            assert_eq!(alloc.committed_size(), size, "whole reservation committed");
+
+            // Title writes, then the shadow syncs host memory to the GPU.
             let test_data = vec![0xAB; size as usize];
-            let alloc = mem.get_allocation(va).expect("Allocation should exist");
             unsafe {
                 std::ptr::copy_nonoverlapping(test_data.as_ptr(), alloc.base_ptr.cast::<u8>(), test_data.len());
             }
-
-            // Update: syncs title memory to GPU
             let copied = shadow.update(va as usize, test_data.len());
             assert_eq!(copied, test_data.len());
 
-            // Verify allocation is committed
-            let alloc = mem.get_allocation(va).expect("Allocation should exist");
-            assert!(!alloc.is_placeholder());
-            assert_eq!(alloc.committed_size(), size);
-
-            // Read back and verify
             let readback = mem.readback_from_gpu(va, 0, size).expect("Readback failed");
-            assert_eq!(readback, test_data, "Data mismatch after upload/readback");
+            assert_eq!(readback, test_data, "Data mismatch after commit and upload");
         }
 
         /// Test partial update of a NativeShadow range.
@@ -2268,9 +2403,35 @@ mod tests {
             let alloc = mem.get_allocation(va).expect("Host allocation should exist");
             assert!(alloc.committed_size() >= size);
 
-            // Read back the updated page
+            // Read back the updated page through an interior title address
             let readback = mem.readback_from_gpu(va + PAGE, 0, PAGE).expect("Partial readback failed");
             assert_eq!(readback, page_data);
+
+            // Surrounding bytes must be preserved: only page 1 changed.
+            let whole = mem.readback_from_gpu(va, 0, size).expect("Whole readback failed");
+            assert_eq!(whole.len(), size as usize);
+            assert_eq!(&whole[page_offset..page_offset + PAGE as usize], &page_data[..], "middle page mismatch");
+            assert!(whole[..page_offset].iter().all(|&b| b == 0), "bytes before the partial write were clobbered");
+            assert!(whole[page_offset + PAGE as usize..].iter().all(|&b| b == 0), "bytes after the partial write were clobbered");
+
+            // Interior addressing: (va + PAGE, 0) names the same bytes as (va, PAGE),
+            // matching how get_gpu_va translates interior addresses.
+            let base_gpu = mem.get_gpu_va(va).expect("base GPU VA");
+            assert_eq!(mem.get_gpu_va(va + PAGE), Some(base_gpu + PAGE), "interior GPU VA translation");
+            let shifted: Vec<u8> = (0..PAGE as usize).map(|i| (i.wrapping_mul(7) & 0xFF) as u8).collect();
+            mem.upload_to_gpu(va + PAGE, 0, &shifted).expect("interior upload failed");
+            assert_eq!(mem.readback_from_gpu(va, PAGE, PAGE).unwrap(), shifted, "interior upload did not land at base+PAGE");
+            // A non-zero offset shifts by the interior distance: (va + PAGE, PAGE) is page 2.
+            mem.upload_to_gpu(va + PAGE, PAGE, &page_data).expect("shifted interior upload failed");
+            assert_eq!(mem.readback_from_gpu(va + 2 * PAGE, 0, PAGE).unwrap(), page_data, "shifted interior upload landed at wrong offset");
+            // Page 3 is still untouched.
+            assert!(mem.readback_from_gpu(va + 3 * PAGE, 0, PAGE).unwrap().iter().all(|&b| b == 0), "last page clobbered");
+
+            // Bounds are enforced for interior addresses, not silently truncated.
+            assert!(mem.readback_from_gpu(va + 3 * PAGE + 1, 0, PAGE).is_err(), "readback past the binding must fail");
+            assert!(mem.readback_from_gpu(va + 2 * PAGE, 2 * PAGE, 1).is_err(), "readback offset past the binding must fail");
+            assert!(mem.upload_to_gpu(va + 3 * PAGE, PAGE, &page_data).is_err(), "upload past the binding must fail");
+            assert!(mem.readback_from_gpu(va + size + PAGE, 0, PAGE).is_err(), "unbound address must fail");
         }
     }
 }
