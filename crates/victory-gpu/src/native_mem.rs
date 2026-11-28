@@ -1019,7 +1019,7 @@ impl NativeMemory {
         anyhow::ensure!(aligned_va.checked_add(size).is_some(), "allocation address overflow");
 
         if placeholder {
-            // Reserve address space without committing
+            // Reserve address space without committing at the title VA
             let ptr = unsafe {
                 VirtualAlloc(
                     aligned_va as *mut _,
@@ -1033,21 +1033,22 @@ impl NativeMemory {
                 return Err(anyhow::anyhow!("VirtualAlloc reserve failed"));
             }
 
-            let allocated_va = ptr as u64;
+            let host_va = ptr as u64;
             let alloc = Arc::new(HostAllocation {
-                title_va: allocated_va,
+                title_va: aligned_va,
                 size,
                 protect,
                 placeholder: AtomicBool::new(true),
                 base_ptr: ptr,
                 committed_size: AtomicU64::new(0),
             });
-            self.allocations.insert(allocated_va, alloc);
+            // Key by title VA (aligned_va) for lookup consistency
+            self.allocations.insert(aligned_va, alloc);
             self.stats.host_allocations.fetch_add(1, Ordering::Relaxed);
-            debug!("Reserved title VA {:#x} + {:#x} (placeholder)", aligned_va, size);
-            Ok(allocated_va)
+            debug!("Reserved title VA {:#x} + {:#x} (placeholder) -> host VA {:#x}", aligned_va, size, host_va);
+            Ok(aligned_va)
         } else {
-            // Commit memory
+            // Commit memory at the title VA
             let ptr = unsafe {
                 VirtualAlloc(
                     aligned_va as *mut std::ffi::c_void,
@@ -1061,19 +1062,20 @@ impl NativeMemory {
                 return Err(anyhow::anyhow!("VirtualAlloc commit failed"));
             }
 
-            let allocated_va = ptr as u64;
+            let host_va = ptr as u64;
             let alloc = Arc::new(HostAllocation {
-                title_va: allocated_va,
+                title_va: aligned_va,
                 size,
                 protect,
                 placeholder: AtomicBool::new(false),
                 base_ptr: ptr,
                 committed_size: AtomicU64::new(size),
             });
-            self.allocations.insert(allocated_va, alloc);
+            // Key by title VA (aligned_va) for lookup consistency
+            self.allocations.insert(aligned_va, alloc);
             self.stats.host_allocations.fetch_add(1, Ordering::Relaxed);
-            debug!("Allocated title VA {:#x} + {:#x}", aligned_va, size);
-            Ok(allocated_va)
+            debug!("Allocated title VA {:#x} + {:#x} -> host VA {:#x}", aligned_va, size, host_va);
+            Ok(aligned_va)
         }
     }
 
@@ -1646,44 +1648,37 @@ impl NativeMemory {
         Ok(placeholder)
     }
 
-    /// Allocate a new committed host allocation.
-    fn allocate_committed(&self, aligned_va: u64, size: u64, protect: u32) -> anyhow::Result<Arc<HostAllocation>> {
-        // Try to allocate
+    /// Allocate a new committed host allocation for the given title VA.
+    /// Allocates at any available host address (not necessarily the title VA).
+    fn allocate_committed(&self, title_va: u64, size: u64, protect: u32) -> anyhow::Result<Arc<HostAllocation>> {
+        // Allocate at any available address (NULL = let OS choose)
         let ptr = unsafe {
             windows_sys::Win32::System::Memory::VirtualAlloc(
-                aligned_va as *mut std::ffi::c_void,
+                std::ptr::null_mut(),
                 size as usize,
                 SYS_MEM_RESERVE | SYS_MEM_COMMIT,
                 protect,
             )
         };
         if ptr.is_null() {
-            // Allocation failed. Check if another thread already allocated this range.
             let error = std::io::Error::last_os_error();
-            // If the address is already allocated, try to get the existing allocation.
-            if error.raw_os_error() == Some(487) || error.raw_os_error() == Some(183) {
-                // ERROR_INVALID_ADDRESS (487) or ERROR_ALREADY_EXISTS (183)
-                if let Some(existing) = self.allocations.get(&aligned_va) {
-                    if !existing.is_placeholder() && existing.committed_size() >= size {
-                        return Ok(existing.clone());
-                    }
-                }
-            }
             self.stats.allocation_failures.fetch_add(1, Ordering::Relaxed);
             return Err(anyhow::anyhow!("VirtualAlloc commit failed: {}", error));
         }
 
+        let host_va = ptr as u64;
         let alloc = Arc::new(HostAllocation {
-            title_va: aligned_va,
+            title_va,
             size,
             protect,
             placeholder: AtomicBool::new(false),
             base_ptr: ptr,
             committed_size: AtomicU64::new(size),
         });
-        self.allocations.insert(aligned_va, alloc.clone());
+        // Key by title VA for lookup consistency
+        self.allocations.insert(title_va, alloc.clone());
         self.stats.host_allocations.fetch_add(1, Ordering::Relaxed);
-        debug!("Allocated committed title VA {:#x} + {:#x}", aligned_va, size);
+        debug!("Allocated committed title VA {:#x} + {:#x} -> host VA {:#x}", title_va, size, host_va);
         Ok(alloc)
     }
 
