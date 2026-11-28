@@ -1605,7 +1605,9 @@ impl NativeMemory {
         let size = aligned_end.checked_sub(aligned_va).ok_or_else(|| anyhow::anyhow!("size overflow"))?;
 
         eprintln!("ensure_committed_allocation: address={:#x}, len={:#x}, aligned_va={:#x}, aligned_end={:#x}, size={:#x}", address_u64, len_u64, aligned_va, aligned_end, size);
-        eprintln!("  allocations before: {:?}", self.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+        let before: Vec<_> = self.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect();
+        eprintln!("  allocations before: {:?}", before);
+        let _ = std::io::stderr().flush();
 
         // First, check if there's a placeholder allocation covering this range
         if let Some(placeholder) = self.allocations.iter().find(|a| {
@@ -1616,6 +1618,7 @@ impl NativeMemory {
         }) {
             let placeholder = placeholder.value().clone();
             eprintln!("  Found placeholder: title_va={:#x}, size={:#x}", placeholder.title_va, placeholder.size);
+            let _ = std::io::stderr().flush();
             // Commit the placeholder allocation
             return self.commit_placeholder(placeholder, aligned_va, size);
         }
@@ -1623,7 +1626,9 @@ impl NativeMemory {
         // No existing allocation (placeholder or committed) covers this range.
         // Create a new committed allocation.
         let result = self.allocate_committed(aligned_va, size, SYS_PAGE_READWRITE);
-        eprintln!("  allocations after allocate_committed: {:?}", self.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+        let after: Vec<_> = self.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect();
+        eprintln!("  allocations after allocate_committed: {:?}", after);
+        let _ = std::io::stderr().flush();
         result
     }
 
@@ -2231,6 +2236,7 @@ mod tests {
 
             // Debug: dump allocations map
             eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+            let _ = std::io::stderr().flush();
 
             // Now host allocation exists - simulate title writing to memory
             let test_data: Vec<u8> = (0..size as usize).map(|i| (i & 0xFF) as u8).collect();
@@ -2282,6 +2288,7 @@ mod tests {
 
             // Debug: dump allocations map
             eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+            let _ = std::io::stderr().flush();
 
             // Now placeholder is committed - simulate title writing to memory
             let test_data = vec![0xAB; size as usize];
@@ -2323,6 +2330,7 @@ mod tests {
 
             // Verify host allocation was created - dump map for debugging
             eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+            let _ = std::io::stderr().flush();
 
             // Now host allocation exists - simulate title writing to middle page
             let page_offset = PAGE as usize;
