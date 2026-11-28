@@ -2238,6 +2238,11 @@ mod tests {
             eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
             let _ = std::io::stderr().flush();
 
+            // Direct map check
+            let direct_get = mem.allocations.get(&va);
+            eprintln!("Direct map get(&{:#x}): {:?}", va, direct_get.as_ref().map(|e| (e.key(), e.value().title_va, e.value().committed_size())));
+            let _ = std::io::stderr().flush();
+
             // Now host allocation exists - simulate title writing to memory
             let test_data: Vec<u8> = (0..size as usize).map(|i| (i & 0xFF) as u8).collect();
             let alloc = mem.get_allocation(va).expect("Host allocation should exist after first update");
@@ -2290,6 +2295,11 @@ mod tests {
             eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
             let _ = std::io::stderr().flush();
 
+            // Direct map check
+            let direct_get = mem.allocations.get(&va);
+            eprintln!("Direct map get(&{:#x}): {:?}", va, direct_get.as_ref().map(|e| (e.key(), e.value().title_va, e.value().committed_size())));
+            let _ = std::io::stderr().flush();
+
             // Now placeholder is committed - simulate title writing to memory
             let test_data = vec![0xAB; size as usize];
             let alloc = mem.get_allocation(va).expect("Allocation should exist after commitment");
@@ -2330,6 +2340,11 @@ mod tests {
 
             // Verify host allocation was created - dump map for debugging
             eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+            let _ = std::io::stderr().flush();
+
+            // Direct map check
+            let direct_get = mem.allocations.get(&va);
+            eprintln!("Direct map get(&{:#x}): {:?}", va, direct_get.as_ref().map(|e| (e.key(), e.value().title_va, e.value().committed_size())));
             let _ = std::io::stderr().flush();
 
             // Now host allocation exists - simulate title writing to middle page
