@@ -2218,18 +2218,26 @@ mod tests {
             // Now create a NativeShadow for this range (as find_handle would do)
             let shadow = NativeShadow::new(mem.clone(), va, size, true).expect("NativeShadow creation failed");
 
-            // Simulate title writing to memory: write test data to host allocation
+            // First update: triggers lazy host allocation creation via ensure_committed_allocation
+            // This creates a zeroed committed allocation
+            let copied = shadow.update(va as usize, size as usize);
+            assert_eq!(copied, size as usize, "First update should return full size");
+
+            // Debug: dump allocations map
+            eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+
+            // Now host allocation exists - simulate title writing to memory
             let test_data: Vec<u8> = (0..size as usize).map(|i| (i & 0xFF) as u8).collect();
-            let alloc = mem.get_allocation(va).expect("Host allocation should exist after NativeShadow creation");
+            let alloc = mem.get_allocation(va).expect("Host allocation should exist after first update");
             unsafe {
                 std::ptr::copy_nonoverlapping(test_data.as_ptr(), alloc.base_ptr.cast::<u8>(), test_data.len());
             }
 
-            // Update the shadow - syncs host (title) memory to GPU
+            // Second update: syncs title memory to GPU
             let copied = shadow.update(va as usize, test_data.len());
             assert_eq!(copied, test_data.len(), "Update should copy all bytes");
 
-            // Verify host allocation was created
+            // Verify host allocation was created and is committed
             let alloc = mem.get_allocation(va).expect("Host allocation should exist");
             assert!(!alloc.is_placeholder(), "Allocation should be committed");
             assert!(alloc.committed_size() >= size, "Allocation should cover the range");
@@ -2261,15 +2269,23 @@ mod tests {
             // Create NativeShadow
             let shadow = NativeShadow::new(mem.clone(), va, size, true).expect("NativeShadow creation failed");
 
-            // Simulate title writing to memory: write test data to host allocation
-            // This should trigger placeholder commitment
+            // First update: triggers placeholder commitment via commit_placeholder
+            // This commits the reserved memory with PAGE_READWRITE
+            let copied = shadow.update(va as usize, size as usize);
+            assert_eq!(copied, size as usize, "First update should return full size");
+
+            // Debug: dump allocations map
+            eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+
+            // Now placeholder is committed - simulate title writing to memory
             let test_data = vec![0xAB; size as usize];
-            let alloc = mem.get_allocation(va).expect("Placeholder allocation should exist");
+            let alloc = mem.get_allocation(va).expect("Allocation should exist after commitment");
+            assert!(!alloc.is_placeholder(), "Placeholder should be committed after first update");
             unsafe {
                 std::ptr::copy_nonoverlapping(test_data.as_ptr(), alloc.base_ptr.cast::<u8>(), test_data.len());
             }
 
-            // Update the shadow - syncs host (title) memory to GPU, commits placeholder
+            // Second update: syncs title memory to GPU
             let copied = shadow.update(va as usize, test_data.len());
             assert_eq!(copied, test_data.len());
 
@@ -2295,10 +2311,17 @@ mod tests {
 
             let shadow = NativeShadow::new(mem.clone(), va, size, true).expect("NativeShadow creation failed");
 
-            // Simulate title writing to middle page of memory
+            // First update: triggers lazy host allocation creation
+            let copied = shadow.update(va as usize, size as usize);
+            assert_eq!(copied, size as usize, "First update should return full size");
+
+            // Verify host allocation was created - dump map for debugging
+            eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
+
+            // Now host allocation exists - simulate title writing to middle page
             let page_offset = PAGE as usize;
             let page_data = vec![0xCD; PAGE as usize];
-            let alloc = mem.get_allocation(va).expect("Host allocation should exist");
+            let alloc = mem.get_allocation(va).expect("Host allocation should exist after first update");
             unsafe {
                 std::ptr::copy_nonoverlapping(page_data.as_ptr(), alloc.base_ptr.cast::<u8>().add(page_offset), page_data.len());
             }
