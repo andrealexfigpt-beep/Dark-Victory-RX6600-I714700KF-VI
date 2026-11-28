@@ -1010,6 +1010,11 @@ impl NativeMemory {
 
     /// Allocate title virtual memory (replaces XMemVirtualAlloc).
     /// Returns the base title VA.
+    /// 
+    /// Note: The native backend only supports committed allocations (placeholder=false).
+    /// Placeholder reservations are handled by xmem/Windows directly; the backend is
+    /// notified only for committed ranges. This function always creates a committed
+    /// allocation at an OS-chosen host address, keyed by the title VA.
     pub fn allocate(&self, title_va: u64, size: u64, protect: u32, placeholder: bool) -> anyhow::Result<u64> {
         anyhow::ensure!(size != 0, "empty allocation");
         let aligned_va = title_va & !(PAGE - 1);
@@ -1019,64 +1024,40 @@ impl NativeMemory {
         anyhow::ensure!(aligned_va.checked_add(size).is_some(), "allocation address overflow");
 
         if placeholder {
-            // Reserve address space without committing at the title VA
-            let ptr = unsafe {
-                VirtualAlloc(
-                    aligned_va as *mut _,
-                    size as usize,
-                    SYS_MEM_RESERVE,
-                    SYS_PAGE_READWRITE,
-                )
-            };
-            if ptr.is_null() {
-                self.stats.allocation_failures.fetch_add(1, Ordering::Relaxed);
-                return Err(anyhow::anyhow!("VirtualAlloc reserve failed"));
-            }
-
-            let host_va = ptr as u64;
-            let alloc = Arc::new(HostAllocation {
-                title_va: aligned_va,
-                size,
-                protect,
-                placeholder: AtomicBool::new(true),
-                base_ptr: ptr,
-                committed_size: AtomicU64::new(0),
-            });
-            // Key by title VA (aligned_va) for lookup consistency
-            self.allocations.insert(aligned_va, alloc);
-            self.stats.host_allocations.fetch_add(1, Ordering::Relaxed);
-            debug!("Reserved title VA {:#x} + {:#x} (placeholder) -> host VA {:#x}", aligned_va, size, host_va);
-            Ok(aligned_va)
-        } else {
-            // Commit memory at the title VA
-            let ptr = unsafe {
-                VirtualAlloc(
-                    aligned_va as *mut std::ffi::c_void,
-                    size as usize,
-                    SYS_MEM_RESERVE | SYS_MEM_COMMIT,
-                    protect,
-                )
-            };
-            if ptr.is_null() {
-                self.stats.allocation_failures.fetch_add(1, Ordering::Relaxed);
-                return Err(anyhow::anyhow!("VirtualAlloc commit failed"));
-            }
-
-            let host_va = ptr as u64;
-            let alloc = Arc::new(HostAllocation {
-                title_va: aligned_va,
-                size,
-                protect,
-                placeholder: AtomicBool::new(false),
-                base_ptr: ptr,
-                committed_size: AtomicU64::new(size),
-            });
-            // Key by title VA (aligned_va) for lookup consistency
-            self.allocations.insert(aligned_va, alloc);
-            self.stats.host_allocations.fetch_add(1, Ordering::Relaxed);
-            debug!("Allocated title VA {:#x} + {:#x} -> host VA {:#x}", aligned_va, size, host_va);
-            Ok(aligned_va)
+            // Placeholder reservations are not created by the native backend.
+            // xmem/Windows handles reservation; backend is notified only for committed ranges.
+            // Treat as a committed allocation at OS-chosen address.
+            debug!("Placeholder allocation requested at title VA {:#x}; creating committed allocation instead", aligned_va);
         }
+
+        // Always create committed allocation at OS-chosen address
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null_mut(),
+                size as usize,
+                SYS_MEM_RESERVE | SYS_MEM_COMMIT,
+                protect,
+            )
+        };
+        if ptr.is_null() {
+            self.stats.allocation_failures.fetch_add(1, Ordering::Relaxed);
+            return Err(anyhow::anyhow!("VirtualAlloc commit failed"));
+        }
+
+        let host_va = ptr as u64;
+        let alloc = Arc::new(HostAllocation {
+            title_va: aligned_va,
+            size,
+            protect,
+            placeholder: AtomicBool::new(false),
+            base_ptr: ptr,
+            committed_size: AtomicU64::new(size),
+        });
+        // Key by title VA (aligned_va) for lookup consistency
+        self.allocations.insert(aligned_va, alloc);
+        self.stats.host_allocations.fetch_add(1, Ordering::Relaxed);
+        debug!("Allocated title VA {:#x} + {:#x} -> host VA {:#x}", aligned_va, size, host_va);
+        Ok(aligned_va)
     }
 
     /// Free title virtual memory (replaces XMemVirtualFree).
@@ -1593,7 +1574,7 @@ impl NativeMemory {
     }
 
     /// Ensure a committed allocation exists for the given address range.
-    /// Commits an existing placeholder allocation or creates a new one.
+    /// Creates a new committed allocation at OS-chosen address if none exists.
     fn ensure_committed_allocation(&self, address: usize, len: usize) -> anyhow::Result<Arc<HostAllocation>> {
         let address_u64 = address as u64;
         let len_u64 = len as u64;
@@ -1604,59 +1585,14 @@ impl NativeMemory {
         let aligned_end = end_va.next_multiple_of(PAGE);
         let size = aligned_end.checked_sub(aligned_va).ok_or_else(|| anyhow::anyhow!("size overflow"))?;
 
-        eprintln!("ensure_committed_allocation: address={:#x}, len={:#x}, aligned_va={:#x}, aligned_end={:#x}, size={:#x}", address_u64, len_u64, aligned_va, aligned_end, size);
-        let before: Vec<_> = self.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect();
-        eprintln!("  allocations before: {:?}", before);
-        let _ = std::io::stderr().flush();
-
-        // First, check if there's a placeholder allocation covering this range
-        if let Some(placeholder) = self.allocations.iter().find(|a| {
-            let a = a.value();
-            a.is_placeholder()
-                && aligned_va >= a.title_va
-                && aligned_end <= a.title_va + a.size
-        }) {
-            let placeholder = placeholder.value().clone();
-            eprintln!("  Found placeholder: title_va={:#x}, size={:#x}", placeholder.title_va, placeholder.size);
-            let _ = std::io::stderr().flush();
-            // Commit the placeholder allocation
-            return self.commit_placeholder(placeholder, aligned_va, size);
+        // First, check if there's already a committed allocation covering this range
+        if let Some(allocation) = self.find_committed_allocation(address, len) {
+            return Ok(allocation);
         }
 
-        // No existing allocation (placeholder or committed) covers this range.
-        // Create a new committed allocation.
-        let result = self.allocate_committed(aligned_va, size, SYS_PAGE_READWRITE);
-        let after: Vec<_> = self.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect();
-        eprintln!("  allocations after allocate_committed: {:?}", after);
-        let _ = std::io::stderr().flush();
-        result
-    }
-
-    /// Commit a placeholder allocation for the given range.
-    fn commit_placeholder(
-        &self,
-        placeholder: Arc<HostAllocation>,
-        aligned_va: u64,
-        size: u64,
-    ) -> anyhow::Result<Arc<HostAllocation>> {
-        // The placeholder covers a larger range. We need to commit the requested sub-range.
-        // For simplicity, commit the entire placeholder range.
-        let ptr = unsafe {
-            windows_sys::Win32::System::Memory::VirtualAlloc(
-                placeholder.base_ptr,
-                placeholder.size as usize,
-                SYS_MEM_COMMIT,
-                placeholder.protect,
-            )
-        };
-        if ptr.is_null() {
-            return Err(anyhow::anyhow!("VirtualAlloc commit failed for placeholder"));
-        }
-
-        // Update the existing allocation in place (atomic fields)
-        placeholder.set_committed(placeholder.size);
-        debug!("Committed placeholder title VA {:#x} + {:#x}", placeholder.title_va, placeholder.size);
-        Ok(placeholder)
+        // No existing committed allocation covers this range.
+        // Create a new committed allocation at OS-chosen address.
+        self.allocate_committed(aligned_va, size, SYS_PAGE_READWRITE)
     }
 
     /// Allocate a new committed host allocation for the given title VA.
@@ -2234,15 +2170,6 @@ mod tests {
             let copied = shadow.update(va as usize, size as usize);
             assert_eq!(copied, size as usize, "First update should return full size");
 
-            // Debug: dump allocations map
-            eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
-            let _ = std::io::stderr().flush();
-
-            // Direct map check
-            let direct_get = mem.allocations.get(&va);
-            eprintln!("Direct map get(&{:#x}): {:?}", va, direct_get.as_ref().map(|e| (e.key(), e.value().title_va, e.value().committed_size())));
-            let _ = std::io::stderr().flush();
-
             // Now host allocation exists - simulate title writing to memory
             let test_data: Vec<u8> = (0..size as usize).map(|i| (i & 0xFF) as u8).collect();
             let alloc = mem.get_allocation(va).expect("Host allocation should exist after first update");
@@ -2264,21 +2191,23 @@ mod tests {
             assert_eq!(readback, test_data, "Data mismatch after upload/readback");
         }
 
-        /// Test that NativeShadow works with placeholder allocations (reserved but not committed).
+        /// Test that NativeShadow works with on-demand committed allocation (production path).
+        /// This simulates the scenario where xmem allocates committed memory and notifies the backend,
+        /// then the title writes to it and NativeShadow syncs to GPU.
         #[test]
-        fn test_native_shadow_with_placeholder_allocation() {
+        fn test_native_shadow_on_demand_committed_allocation() {
             let (device, copy_queue) = create_test_device();
             let mem = Arc::new(NativeMemory::new(device.clone(), copy_queue.clone()).expect("Failed to create native memory"));
 
-            // Reserve address space as placeholder (like XMemVirtualAlloc with PAGES_64K, no MEM_COMMIT)
+            // Allocate committed memory directly (like xmem would for a committed allocation)
             let va = 0x1300_0000;
             let size = PAGE * 16; // 1 MiB
-            mem.allocate(va, size, 0x04, true).expect("Placeholder allocation failed");
+            mem.allocate(va, size, 0x04, false).expect("Committed allocation failed");
 
-            // Verify it's a placeholder
-            let alloc = mem.get_allocation(va).expect("Placeholder allocation should exist");
-            assert!(alloc.is_placeholder());
-            assert_eq!(alloc.committed_size(), 0);
+            // Verify it's committed
+            let alloc = mem.get_allocation(va).expect("Committed allocation should exist");
+            assert!(!alloc.is_placeholder());
+            assert_eq!(alloc.committed_size(), size);
 
             // Create GPU resource
             let _gpu_binding = mem.create_gpu_resource(va, size, true).expect("GPU resource creation failed");
@@ -2286,40 +2215,25 @@ mod tests {
             // Create NativeShadow
             let shadow = NativeShadow::new(mem.clone(), va, size, true).expect("NativeShadow creation failed");
 
-            // First update: triggers placeholder commitment via commit_placeholder
-            // This commits the reserved memory with PAGE_READWRITE
-            let copied = shadow.update(va as usize, size as usize);
-            assert_eq!(copied, size as usize, "First update should return full size");
-
-            // Debug: dump allocations map
-            eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
-            let _ = std::io::stderr().flush();
-
-            // Direct map check
-            let direct_get = mem.allocations.get(&va);
-            eprintln!("Direct map get(&{:#x}): {:?}", va, direct_get.as_ref().map(|e| (e.key(), e.value().title_va, e.value().committed_size())));
-            let _ = std::io::stderr().flush();
-
-            // Now placeholder is committed - simulate title writing to memory
+            // Simulate title writing to memory
             let test_data = vec![0xAB; size as usize];
-            let alloc = mem.get_allocation(va).expect("Allocation should exist after commitment");
-            assert!(!alloc.is_placeholder(), "Placeholder should be committed after first update");
+            let alloc = mem.get_allocation(va).expect("Allocation should exist");
             unsafe {
                 std::ptr::copy_nonoverlapping(test_data.as_ptr(), alloc.base_ptr.cast::<u8>(), test_data.len());
             }
 
-            // Second update: syncs title memory to GPU
+            // Update: syncs title memory to GPU
             let copied = shadow.update(va as usize, test_data.len());
             assert_eq!(copied, test_data.len());
 
-            // Verify placeholder was committed
-            let alloc = mem.get_allocation(va).expect("Allocation should still exist");
-            assert!(!alloc.is_placeholder(), "Placeholder should have been committed");
-            assert_eq!(alloc.committed_size(), size, "Allocation should be fully committed");
+            // Verify allocation is committed
+            let alloc = mem.get_allocation(va).expect("Allocation should exist");
+            assert!(!alloc.is_placeholder());
+            assert_eq!(alloc.committed_size(), size);
 
             // Read back and verify
             let readback = mem.readback_from_gpu(va, 0, size).expect("Readback failed");
-            assert_eq!(readback, test_data, "Data mismatch after commit and upload");
+            assert_eq!(readback, test_data, "Data mismatch after upload/readback");
         }
 
         /// Test partial update of a NativeShadow range.
@@ -2337,15 +2251,6 @@ mod tests {
             // First update: triggers lazy host allocation creation
             let copied = shadow.update(va as usize, size as usize);
             assert_eq!(copied, size as usize, "First update should return full size");
-
-            // Verify host allocation was created - dump map for debugging
-            eprintln!("Allocations after first update: {:?}", mem.allocations.iter().map(|e| (e.key(), e.value().title_va, e.value().committed_size())).collect::<Vec<_>>());
-            let _ = std::io::stderr().flush();
-
-            // Direct map check
-            let direct_get = mem.allocations.get(&va);
-            eprintln!("Direct map get(&{:#x}): {:?}", va, direct_get.as_ref().map(|e| (e.key(), e.value().title_va, e.value().committed_size())));
-            let _ = std::io::stderr().flush();
 
             // Now host allocation exists - simulate title writing to middle page
             let page_offset = PAGE as usize;
